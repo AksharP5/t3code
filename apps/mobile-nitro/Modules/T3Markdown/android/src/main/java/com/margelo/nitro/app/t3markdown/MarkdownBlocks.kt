@@ -7,8 +7,10 @@ import android.graphics.Canvas
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.Bundle
 import android.text.Layout
 import android.text.Spanned
 import android.text.StaticLayout
@@ -21,6 +23,9 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.widget.HorizontalScrollView
+import androidx.core.view.ViewCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+import androidx.customview.widget.ExploreByTouchHelper
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
@@ -90,6 +95,8 @@ internal class TableGrid(
 ) {
   val width = columnWidths.sum() + border
   val height = rowHeights.sum() + border
+  // Only accessibility needs random access to a row's bounds.
+  val rowEdges by lazy { rowHeights.runningFold(0, Int::plus) }
 }
 
 internal class TableSegment(
@@ -425,6 +432,11 @@ internal class CodeBlockView(context: Context) : ViewGroup(context) {
 /** Draws a table's shared grid and takes the taps on the links in its cells. */
 private class TableGridView(context: Context) : View(context) {
   var grid: TableGrid? = null
+    set(value) {
+      if (field === value) return
+      field = value
+      rows.invalidateRoot()
+    }
   var tableStyle: MarkdownStyle? = null
   var callbacks: MarkdownCallbacks? = null
   private val radius = BLOCK_RADIUS_DP * resources.displayMetrics.density
@@ -436,7 +448,43 @@ private class TableGridView(context: Context) : View(context) {
   private var downY = 0f
   private var activeUrl: String? = null
 
+  // The table is drawn on one canvas. Expose each nonempty row as static text.
+  private val rows = object : ExploreByTouchHelper(this) {
+    override fun getVisibleVirtualViews(ids: MutableList<Int>) {
+      val shown = grid ?: return
+      for (row in shown.cells.indices) {
+        if (shown.cells[row].any { it != null }) ids.add(row)
+      }
+    }
+
+    override fun getVirtualViewAt(x: Float, y: Float): Int {
+      val shown = grid ?: return INVALID_ID
+      if (x < 0 || x >= shown.width || y < 0) return INVALID_ID
+      val row = shown.cells.indices.firstOrNull { y < shown.rowEdges[it + 1] } ?: return INVALID_ID
+      return if (shown.cells[row].any { it != null }) row else INVALID_ID
+    }
+
+    override fun onPopulateNodeForVirtualView(row: Int, node: AccessibilityNodeInfoCompat) {
+      val shown = grid
+      val cells = shown?.cells?.getOrNull(row)
+      // A service can ask for a previous row after a streaming edit or a recycled view.
+      val bounds = if (shown == null || cells == null) Rect()
+        else Rect(0, shown.rowEdges[row], shown.width, shown.rowEdges[row + 1])
+      setBoundsInScreenFromBoundsInParent(node, bounds)
+      node.text = cells?.mapNotNull { it?.text }?.joinToString(", ").orEmpty()
+      node.isHeading = row == 0
+      node.isFocusable = false
+    }
+
+    override fun onPerformActionForVirtualView(row: Int, action: Int, args: Bundle?) = false
+  }
+
+  override fun dispatchHoverEvent(event: MotionEvent): Boolean =
+    rows.dispatchHoverEvent(event) || super.dispatchHoverEvent(event)
+
   init {
+    ViewCompat.setAccessibilityDelegate(this, rows)
+    isFocusable = false
     fill.style = Paint.Style.FILL
     stroke.style = Paint.Style.STROKE
     outlineProvider = RoundedOutline(radius)
