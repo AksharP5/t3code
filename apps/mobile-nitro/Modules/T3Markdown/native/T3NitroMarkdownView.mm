@@ -1,5 +1,6 @@
 #import "T3NitroMarkdownView.h"
 
+#import "ENRMAccessibilityLabels.h"
 #import "ENRMBlockSlotRevealController.h"
 #import "ENRMBlockSlotSegmentView.h"
 #import "ENRMBlockquoteContainerView.h"
@@ -802,6 +803,12 @@ static void T3UpdateNestedViewports(UIView *view, ENRMVisibleArea *area, BOOL fo
     TableContainerView *table = (TableContainerView *)view;
     if (table.config != _config) {
       table.config = _config;
+    }
+    // TableContainerView builds each VoiceOver label from this template.
+    if (table.accessibilityLabels == nil) {
+      ENRMAccessibilityLabels *labels = [[ENRMAccessibilityLabels alloc] init];
+      labels.tableRow = @"{content}";
+      table.accessibilityLabels = labels;
     }
     table.dynamicProps = _dynamicBlockProps;
     table.onLinkPress = ^(NSString *url) { [weakSelf emitLinkPress:url]; };

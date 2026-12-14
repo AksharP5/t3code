@@ -18,6 +18,7 @@ import android.text.StaticLayout
 import android.text.TextDirectionHeuristics
 import android.text.TextPaint
 import android.text.TextUtils
+import android.text.style.BackgroundColorSpan
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -98,28 +99,39 @@ internal class TableGrid(
   val width = columnWidths.sum() + border
   val height = rowHeights.sum() + border
 
-  // Only build labels if an accessibility service asks for the table.
   class Row(val label: String, val bounds: Rect)
 
-  val rows by lazy {
+  // Keep row indices stable when a cell or a whole row is blank.
+  val accessibleRows by lazy {
     var top = 0
     cells.mapIndexed { index, rowCells ->
       val bottom = if (index == rowHeights.lastIndex) height else top + rowHeights[index]
-      val label = rowCells.mapNotNull { cell ->
-        val text = cell?.text ?: return@mapNotNull null
-        val images = (text as? Spanned)?.getSpans(0, text.length, MarkdownImageSpan::class.java)
-        val value = if (images.isNullOrEmpty()) text else {
-          val copy = SpannableStringBuilder(text)
-          for (image in images) copy.replace(copy.getSpanStart(image), copy.getSpanEnd(image), image.alt)
-          copy
-        }
-        value.toString().trim().takeIf { it.isNotEmpty() }
-      }.joinToString(", ")
-      val row = Row(label, Rect(0, top, width, bottom))
+      val label = rowCells.mapNotNull { it?.text?.cellLabel() }.joinToString(", ")
+      val row = if (label.isEmpty()) null else Row(label, Rect(0, top, width, bottom))
       top = bottom
       row
     }
   }
+}
+
+// Inline code has padding for its background. Images occupy one replacement character.
+private fun CharSequence.cellLabel(): String? {
+  if (this !is Spanned) return toString().trim().ifEmpty { null }
+  val images = getSpans(0, length, MarkdownImageSpan::class.java)
+  val codes = getSpans(0, length, BackgroundColorSpan::class.java)
+  if (images.isEmpty() && codes.isEmpty()) return toString().trim().ifEmpty { null }
+  val label = SpannableStringBuilder(this)
+  for (image in images) {
+    label.replace(label.getSpanStart(image), label.getSpanEnd(image), image.alt)
+  }
+  for (code in codes) {
+    val start = label.getSpanStart(code)
+    val end = label.getSpanEnd(code)
+    if (end - start >= 2 && label[start] == ' ' && label[end - 1] == ' ') {
+      label.delete(end - 1, end).delete(start, start + 1)
+    }
+  }
+  return label.toString().trim().ifEmpty { null }
 }
 
 internal class TableSegment(
@@ -457,10 +469,7 @@ private class TableGridView(context: Context) : View(context) {
   var segment: TableSegment? = null
     set(value) {
       if (field === value) return
-      val before = field
-      if (rows.used && before != null && (value == null || !value.source.startsWith(before.source))) {
-        resetRows()
-      }
+      rows.beforeChange(value)
       field = value
       changedRows = true
     }
@@ -477,31 +486,25 @@ private class TableGridView(context: Context) : View(context) {
   private var downY = 0f
   private var activeUrl: String? = null
 
-  // The table is drawn on one canvas. Expose each nonempty row as static text.
-  private inner class Rows : ExploreByTouchHelper(this@TableGridView) {
-    var used = false
-
-    init {
-      ViewCompat.setAccessibilityDelegate(this@TableGridView, this)
-      this@TableGridView.isFocusable = false
-    }
+  // The table is drawn on one canvas. Expose one stop per nonempty row.
+  private val rows = object : ExploreByTouchHelper(this) {
+    private var hovered = INVALID_ID
 
     override fun getVisibleVirtualViews(ids: MutableList<Int>) {
-      grid?.rows?.forEachIndexed { index, row -> if (row.label.isNotEmpty()) ids.add(index) }
+      grid?.accessibleRows?.forEachIndexed { index, row -> if (row != null) ids.add(index) }
     }
 
     override fun getVirtualViewAt(x: Float, y: Float): Int {
-      used = true
-      val rows = grid?.rows ?: return INVALID_ID
-      if (x < 0 || y < 0) return INVALID_ID
-      val index = rows.indexOfFirst { it.bounds.contains(x.toInt(), y.toInt()) && it.label.isNotEmpty() }
-      return if (index < 0) INVALID_ID else index
+      val index = if (x < 0 || y < 0) null else grid?.accessibleRows?.indexOfFirst {
+        it?.bounds?.contains(x.toInt(), y.toInt()) == true
+      }
+      hovered = index?.takeIf { it >= 0 } ?: INVALID_ID
+      return hovered
     }
 
     override fun onPopulateNodeForVirtualView(id: Int, node: AccessibilityNodeInfoCompat) {
-      used = true
       // A service can still query a removed row after an edit.
-      val row = grid?.rows?.getOrNull(id)?.takeIf { it.label.isNotEmpty() }
+      val row = grid?.accessibleRows?.getOrNull(id)
       setBoundsInScreenFromBoundsInParent(node, row?.bounds ?: Rect())
       node.text = row?.label.orEmpty()
       node.isHeading = row != null && id == 0
@@ -509,23 +512,40 @@ private class TableGridView(context: Context) : View(context) {
     }
 
     override fun onPerformActionForVirtualView(id: Int, action: Int, args: Bundle?) = false
-  }
 
-  private var rows = Rows()
-
-  private fun resetRows() {
-    val focused = rows.accessibilityFocusedVirtualViewId
-    if (focused != ExploreByTouchHelper.INVALID_ID) {
-      rows.getAccessibilityNodeProvider(this)?.performAction(
-        focused, AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS, null,
-      )
+    // Rebinding can replace the table under the reader without a focus or hover exit.
+    fun beforeChange(next: TableSegment?) {
+      val focused = accessibilityFocusedVirtualViewId
+      if (focused == INVALID_ID && hovered == INVALID_ID) return
+      val previous = segment
+      val continuing = previous != null && next != null && next.source.startsWith(previous.source)
+      fun removed(id: Int) =
+        id != INVALID_ID && (!continuing || next?.grid?.accessibleRows?.getOrNull(id) == null)
+      if (removed(focused)) {
+        getAccessibilityNodeProvider(this@TableGridView)?.performAction(
+          focused, AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS, null,
+        )
+      }
+      if (removed(hovered)) endHover()
     }
-    // The helper also holds the hovered row, which belongs to the previous table.
-    rows = Rows()
+
+    private fun endHover() {
+      val exit = MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_HOVER_EXIT, 0f, 0f, 0)
+      if (dispatchHoverEvent(exit)) hovered = INVALID_ID
+      exit.recycle()
+    }
+
+    fun hover(event: MotionEvent): Boolean {
+      // Touch exploration may have been switched off during the last hover.
+      if (event.action == MotionEvent.ACTION_HOVER_ENTER && hovered != INVALID_ID) endHover()
+      val handled = dispatchHoverEvent(event)
+      if (handled && event.action == MotionEvent.ACTION_HOVER_EXIT) hovered = INVALID_ID
+      return handled
+    }
   }
 
   override fun onDetachedFromWindow() {
-    if (rows.used) resetRows()
+    rows.beforeChange(null)
     super.onDetachedFromWindow()
   }
 
@@ -535,9 +555,11 @@ private class TableGridView(context: Context) : View(context) {
   }
 
   override fun dispatchHoverEvent(event: MotionEvent): Boolean =
-    rows.dispatchHoverEvent(event) || super.dispatchHoverEvent(event)
+    rows.hover(event) || super.dispatchHoverEvent(event)
 
   init {
+    ViewCompat.setAccessibilityDelegate(this, rows)
+    isFocusable = false
     fill.style = Paint.Style.FILL
     stroke.style = Paint.Style.STROKE
     outlineProvider = RoundedOutline(radius)
