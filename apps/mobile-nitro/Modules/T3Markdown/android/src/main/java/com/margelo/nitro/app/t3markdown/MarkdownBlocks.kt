@@ -12,6 +12,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.Bundle
 import android.text.Layout
+import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.StaticLayout
 import android.text.TextDirectionHeuristics
@@ -22,6 +23,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.HorizontalScrollView
 import androidx.core.view.ViewCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
@@ -95,12 +97,33 @@ internal class TableGrid(
 ) {
   val width = columnWidths.sum() + border
   val height = rowHeights.sum() + border
-  // Only accessibility needs random access to a row's bounds.
-  val rowEdges by lazy { rowHeights.runningFold(0, Int::plus) }
+
+  // Only build labels if an accessibility service asks for the table.
+  class Row(val label: String, val bounds: Rect)
+
+  val rows by lazy {
+    var top = 0
+    cells.mapIndexed { index, rowCells ->
+      val bottom = if (index == rowHeights.lastIndex) height else top + rowHeights[index]
+      val label = rowCells.mapNotNull { cell ->
+        val text = cell?.text ?: return@mapNotNull null
+        val images = (text as? Spanned)?.getSpans(0, text.length, MarkdownImageSpan::class.java)
+        val value = if (images.isNullOrEmpty()) text else {
+          val copy = SpannableStringBuilder(text)
+          for (image in images) copy.replace(copy.getSpanStart(image), copy.getSpanEnd(image), image.alt)
+          copy
+        }
+        value.toString().trim().takeIf { it.isNotEmpty() }
+      }.joinToString(", ")
+      val row = Row(label, Rect(0, top, width, bottom))
+      top = bottom
+      row
+    }
+  }
 }
 
 internal class TableSegment(
-  private val source: String,
+  val source: String,
   private val rows: List<List<CharSequence>>,
   private val alignments: List<Layout.Alignment>,
   override val quoteDepth: Int,
@@ -431,12 +454,18 @@ internal class CodeBlockView(context: Context) : ViewGroup(context) {
 
 /** Draws a table's shared grid and takes the taps on the links in its cells. */
 private class TableGridView(context: Context) : View(context) {
-  var grid: TableGrid? = null
+  var segment: TableSegment? = null
     set(value) {
       if (field === value) return
+      val before = field
+      if (rows.used && before != null && (value == null || !value.source.startsWith(before.source))) {
+        resetRows()
+      }
       field = value
-      rows.invalidateRoot()
+      changedRows = true
     }
+  private val grid get() = segment?.grid
+  private var changedRows = false
   var tableStyle: MarkdownStyle? = null
   var callbacks: MarkdownCallbacks? = null
   private val radius = BLOCK_RADIUS_DP * resources.displayMetrics.density
@@ -449,42 +478,66 @@ private class TableGridView(context: Context) : View(context) {
   private var activeUrl: String? = null
 
   // The table is drawn on one canvas. Expose each nonempty row as static text.
-  private val rows = object : ExploreByTouchHelper(this) {
+  private inner class Rows : ExploreByTouchHelper(this@TableGridView) {
+    var used = false
+
+    init {
+      ViewCompat.setAccessibilityDelegate(this@TableGridView, this)
+      this@TableGridView.isFocusable = false
+    }
+
     override fun getVisibleVirtualViews(ids: MutableList<Int>) {
-      val shown = grid ?: return
-      for (row in shown.cells.indices) {
-        if (shown.cells[row].any { it != null }) ids.add(row)
-      }
+      grid?.rows?.forEachIndexed { index, row -> if (row.label.isNotEmpty()) ids.add(index) }
     }
 
     override fun getVirtualViewAt(x: Float, y: Float): Int {
-      val shown = grid ?: return INVALID_ID
-      if (x < 0 || x >= shown.width || y < 0) return INVALID_ID
-      val row = shown.cells.indices.firstOrNull { y < shown.rowEdges[it + 1] } ?: return INVALID_ID
-      return if (shown.cells[row].any { it != null }) row else INVALID_ID
+      used = true
+      val rows = grid?.rows ?: return INVALID_ID
+      if (x < 0 || y < 0) return INVALID_ID
+      val index = rows.indexOfFirst { it.bounds.contains(x.toInt(), y.toInt()) && it.label.isNotEmpty() }
+      return if (index < 0) INVALID_ID else index
     }
 
-    override fun onPopulateNodeForVirtualView(row: Int, node: AccessibilityNodeInfoCompat) {
-      val shown = grid
-      val cells = shown?.cells?.getOrNull(row)
-      // A service can ask for a previous row after a streaming edit or a recycled view.
-      val bounds = if (shown == null || cells == null) Rect()
-        else Rect(0, shown.rowEdges[row], shown.width, shown.rowEdges[row + 1])
-      setBoundsInScreenFromBoundsInParent(node, bounds)
-      node.text = cells?.mapNotNull { it?.text }?.joinToString(", ").orEmpty()
-      node.isHeading = row == 0
+    override fun onPopulateNodeForVirtualView(id: Int, node: AccessibilityNodeInfoCompat) {
+      used = true
+      // A service can still query a removed row after an edit.
+      val row = grid?.rows?.getOrNull(id)?.takeIf { it.label.isNotEmpty() }
+      setBoundsInScreenFromBoundsInParent(node, row?.bounds ?: Rect())
+      node.text = row?.label.orEmpty()
+      node.isHeading = row != null && id == 0
       node.isFocusable = false
     }
 
-    override fun onPerformActionForVirtualView(row: Int, action: Int, args: Bundle?) = false
+    override fun onPerformActionForVirtualView(id: Int, action: Int, args: Bundle?) = false
+  }
+
+  private var rows = Rows()
+
+  private fun resetRows() {
+    val focused = rows.accessibilityFocusedVirtualViewId
+    if (focused != ExploreByTouchHelper.INVALID_ID) {
+      rows.getAccessibilityNodeProvider(this)?.performAction(
+        focused, AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS, null,
+      )
+    }
+    // The helper also holds the hovered row, which belongs to the previous table.
+    rows = Rows()
+  }
+
+  override fun onDetachedFromWindow() {
+    if (rows.used) resetRows()
+    super.onDetachedFromWindow()
+  }
+
+  override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+    if (changed || changedRows) rows.invalidateRoot()
+    changedRows = false
   }
 
   override fun dispatchHoverEvent(event: MotionEvent): Boolean =
     rows.dispatchHoverEvent(event) || super.dispatchHoverEvent(event)
 
   init {
-    ViewCompat.setAccessibilityDelegate(this, rows)
-    isFocusable = false
     fill.style = Paint.Style.FILL
     stroke.style = Paint.Style.STROKE
     outlineProvider = RoundedOutline(radius)
@@ -585,7 +638,6 @@ private class TableGridView(context: Context) : View(context) {
 internal class TableView(context: Context) : ViewGroup(context) {
   private val gridView = TableGridView(context)
   private val scrollView = BlockScrollView(context)
-  private var segment: TableSegment? = null
 
   init {
     scrollView.addView(gridView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
@@ -594,18 +646,22 @@ internal class TableView(context: Context) : ViewGroup(context) {
 
   fun bind(next: TableSegment, style: MarkdownStyle, callbacks: MarkdownCallbacks) {
     gridView.callbacks = callbacks
-    if (segment === next && gridView.tableStyle === style) return
-    segment = next
+    if (gridView.segment === next && gridView.tableStyle === style) return
     gridView.tableStyle = style
-    gridView.grid = next.grid
+    gridView.segment = next
     gridView.requestLayout()
     gridView.invalidate()
     scrollView.scrollTo(0, 0)
     requestLayout()
   }
 
+  fun unbind() {
+    gridView.segment = null
+    gridView.callbacks = null
+  }
+
   override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-    val shown = segment?.grid
+    val shown = gridView.segment?.grid
     val natural = shown?.width ?: 0
     val width = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) {
       natural
@@ -698,7 +754,10 @@ internal class MarkdownContainerView(context: Context) : ViewGroup(context) {
         textPool.addLast(view)
       }
       is CodeBlockView -> if (codePool.size < POOL_LIMIT) codePool.addLast(view)
-      is TableView -> if (tablePool.size < POOL_LIMIT) tablePool.addLast(view)
+      is TableView -> if (tablePool.size < POOL_LIMIT) {
+        view.unbind()
+        tablePool.addLast(view)
+      }
     }
   }
 
